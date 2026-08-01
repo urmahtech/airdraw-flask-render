@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AirDraw</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #0b0f19;
+    color: #e5e7eb;
+    font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    overflow: hidden;
+  }
+
+  /* ---------- Start screen ---------- */
+  #start-screen {
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 24px;
+  }
+  #start-screen h1 { font-size: 34px; margin-bottom: 8px; }
+  #start-screen p { color: #9ca3af; max-width: 480px; margin-bottom: 32px; }
+  #start-btn {
+    padding: 16px 36px;
+    font-size: 18px;
+    font-weight: 700;
+    color: #0b0f19;
+    background: #22c55e;
+    border: none;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  #start-btn:active { transform: scale(0.98); }
+  #start-error { margin-top: 16px; color: #f87171; font-size: 14px; max-width: 420px; }
+
+  /* ---------- Fullscreen camera stage ---------- */
+  #stage {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: #000;
+  }
+  #stage-inner {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 100%;
+    max-width: calc(100vh * 4 / 3);
+    aspect-ratio: 4 / 3;
+  }
+  #video, #drawCanvas, #cursorCanvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    transform: scaleX(-1); /* mirror, matches server-side flip */
+  }
+  #video { object-fit: cover; }
+  #drawCanvas, #cursorCanvas { pointer-events: none; }
+
+  /* ---------- Toolbar (top band, matches the select-gesture hit zone) ---------- */
+  #toolbar {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 18%;
+    display: flex;
+    z-index: 5;
+  }
+  .swatch {
+    flex: 1;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #fff;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+    border: 2px solid transparent;
+  }
+  .swatch.active { border-color: #fff; }
+
+  #tool-label {
+    position: absolute;
+    left: 12px;
+    bottom: 60px;
+    z-index: 5;
+    font-size: 13px;
+    color: #e5e7eb;
+    background: rgba(0,0,0,0.5);
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+
+  #status-badge {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    padding: 6px 12px;
+    background: rgba(0,0,0,0.55);
+    border-radius: 999px;
+    font-size: 13px;
+    color: #9ca3af;
+    z-index: 6;
+  }
+
+  /* ---------- Controls overlay ---------- */
+  #controls {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 18px;
+    background: linear-gradient(to top, rgba(0,0,0,0.65), transparent);
+    z-index: 6;
+  }
+  #controls button {
+    padding: 12px 22px;
+    font-size: 15px;
+    font-weight: 600;
+    border: none;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  #stop-btn { background: #ef4444; color: white; }
+  #fullscreen-btn { background: #374151; color: #e5e7eb; }
+</style>
+</head>
+<body>
+
+  <div id="start-screen">
+    <h1>✍️ AirDraw</h1>
+    <p>
+      Draw in the air with your hand. Point with your index finger to draw,
+      raise index + middle finger near the top color bar to change color,
+      and hold an open palm for about a second to clear the canvas.
+    </p>
+    <button id="start-btn">Start Your AirDraw</button>
+    <div id="start-error"></div>
+  </div>
+
+  <div id="stage">
+    <div id="status-badge">Live</div>
+    <div id="stage-inner">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="drawCanvas" width="480" height="360"></canvas>
+      <canvas id="cursorCanvas" width="480" height="360"></canvas>
+      <div id="toolbar"></div>
+    </div>
+    <div id="tool-label">Tool: Red</div>
+    <div id="controls">
+      <button id="fullscreen-btn">Fullscreen</button>
+      <button id="stop-btn">Stop</button>
+    </div>
+  </div>
+
+  <!-- hidden capture canvas (sends frames to the server) -->
+  <canvas id="capture" width="480" height="360" style="display:none;"></canvas>
+
+<script>
+// ---- Palette (same as src/config.py, converted from BGR to hex) ----
+const PALETTE = [
+  { name: "Red",    color: "#FF0000" },
+  { name: "Green",  color: "#00FF00" },
+  { name: "Blue",   color: "#0000FF" },
+  { name: "Yellow", color: "#FFFF00" },
+  { name: "Purple", color: "#FF00FF" },
+  { name: "White",  color: "#FFFFFF" },
+  { name: "Eraser", color: "#3a3a3a" },
+];
+const TOOLBAR_FRAC = 0.18;      // must match #toolbar { height: 18% }
+const BRUSH_WIDTH = 6;
+const ERASER_WIDTH = 40;
+const SMOOTHENING = 2;          // lower = catches up faster per update (was 5)
+const CLEAR_HOLD_STEPS = 8;     // ~1s at the ~120ms send interval below
+
+let currentTool = PALETTE[0];
+
+const startScreen = document.getElementById('start-screen');
+const startBtn = document.getElementById('start-btn');
+const startError = document.getElementById('start-error');
+
+const stage = document.getElementById('stage');
+const video = document.getElementById('video');
+const drawCanvas = document.getElementById('drawCanvas');
+const cursorCanvas = document.getElementById('cursorCanvas');
+const drawCtx = drawCanvas.getContext('2d');
+const cursorCtx = cursorCanvas.getContext('2d');
+const toolbarEl = document.getElementById('toolbar');
+const toolLabel = document.getElementById('tool-label');
+
+const captureCanvas = document.getElementById('capture');
+const captureCtx = captureCanvas.getContext('2d');
+
+const stopBtn = document.getElementById('stop-btn');
+const fullscreenBtn = document.getElementById('fullscreen-btn');
+
+let stream = null;
+let running = false;
+let inFlight = false;
+const SEND_INTERVAL_MS = 120; // ~8 fps
+let loopHandle = null;
+
+let smoothX = null, smoothY = null;
+let prevX = 0, prevY = 0;
+let clearHoldCounter = 0;
+
+// ---- Build toolbar UI ----
+PALETTE.forEach((tool, i) => {
+  const el = document.createElement('div');
+  el.className = 'swatch' + (i === 0 ? ' active' : '');
+  el.style.background = tool.name === 'Eraser' ? '#3a3a3a' : tool.color;
+  el.textContent = tool.name;
+  el.dataset.index = i;
+  toolbarEl.appendChild(el);
+});
+
+function selectTool(i) {
+  currentTool = PALETTE[i];
+  [...toolbarEl.children].forEach((el, idx) => {
+    el.classList.toggle('active', idx === i);
+  });
+  toolLabel.textContent = 'Tool: ' + currentTool.name;
+}
+
+function resetStroke() {
+  prevX = 0; prevY = 0;
+  smoothX = null; smoothY = null;
+}
+
+async function startCamera() {
+  startError.textContent = '';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 480, height: 360 },
+      audio: false
+    });
+    video.srcObject = stream;
+
+    startScreen.style.display = 'none';
+    stage.style.display = 'block';
+
+    try { await document.documentElement.requestFullscreen(); } catch (e) {}
+
+    running = true;
+    loopHandle = setInterval(sendFrame, SEND_INTERVAL_MS);
+  } catch (err) {
+    startError.textContent = 'Could not access camera: ' + err.message;
+  }
+}
+
+function stopCamera() {
+  running = false;
+  if (loopHandle) clearInterval(loopHandle);
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = null;
+  }
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  stage.style.display = 'none';
+  startScreen.style.display = 'flex';
+}
+
+async function sendFrame() {
+  if (!running || inFlight || video.readyState < 2) return;
+  inFlight = true;
+  try {
+    captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+    const dataUrl = captureCanvas.toDataURL('image/jpeg', 0.6);
+
+    const res = await fetch('/process', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: dataUrl })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      applyResult(data);
+    }
+  } catch (e) {
+    // skip a frame silently on transient network hiccup
+  } finally {
+    inFlight = false;
+  }
+}
+
+function applyResult(data) {
+  const W = drawCanvas.width, H = drawCanvas.height;
+  cursorCtx.clearRect(0, 0, W, H);
+
+  if (!data.hand_found) {
+    resetStroke();
+    clearHoldCounter = 0;
+    return;
+  }
+
+  const gesture = data.gesture;
+  const [ix, iy] = [data.index[0] * W, data.index[1] * H];
+  const [mx, my] = [data.middle[0] * W, data.middle[1] * H];
+
+  if (gesture === 'select') {
+    resetStroke();
+    const midX = (ix + mx) / 2, midY = (iy + my) / 2;
+    cursorCtx.beginPath();
+    cursorCtx.arc(midX, midY, 10, 0, Math.PI * 2);
+    cursorCtx.strokeStyle = '#ffffff';
+    cursorCtx.lineWidth = 2;
+    cursorCtx.stroke();
+    if (midY < H * TOOLBAR_FRAC) {
+      const idx = Math.min(PALETTE.length - 1, Math.max(0, Math.floor((midX / W) * PALETTE.length)));
+      selectTool(idx);
+    }
+    clearHoldCounter = 0;
+
+  } else if (gesture === 'draw') {
+    if (smoothX === null) { smoothX = ix; smoothY = iy; }
+    else {
+      smoothX += (ix - smoothX) / SMOOTHENING;
+      smoothY += (iy - smoothY) / SMOOTHENING;
+    }
+    cursorCtx.beginPath();
+    cursorCtx.arc(smoothX, smoothY, 7, 0, Math.PI * 2);
+    cursorCtx.fillStyle = currentTool.name === 'Eraser' ? '#888' : currentTool.color;
+    cursorCtx.fill();
+
+    if (smoothY > H * TOOLBAR_FRAC) {
+      if (prevX === 0 && prevY === 0) { prevX = smoothX; prevY = smoothY; }
+      drawCtx.beginPath();
+      if (currentTool.name === 'Eraser') {
+        drawCtx.globalCompositeOperation = 'destination-out';
+        drawCtx.lineWidth = ERASER_WIDTH;
+      } else {
+        drawCtx.globalCompositeOperation = 'source-over';
+        drawCtx.strokeStyle = currentTool.color;
+        drawCtx.lineWidth = BRUSH_WIDTH;
+      }
+      drawCtx.lineCap = 'round';
+      drawCtx.moveTo(prevX, prevY);
+      drawCtx.lineTo(smoothX, smoothY);
+      drawCtx.stroke();
+      prevX = smoothX; prevY = smoothY;
+    } else {
+      resetStroke();
+    }
+    clearHoldCounter = 0;
+
+  } else if (gesture === 'clear') {
+    resetStroke();
+    clearHoldCounter += 1;
+    if (clearHoldCounter >= CLEAR_HOLD_STEPS) {
+      drawCtx.clearRect(0, 0, W, H);
+      clearHoldCounter = 0;
+    }
+  } else {
+    resetStroke();
+    clearHoldCounter = 0;
+  }
+}
+
+startBtn.addEventListener('click', startCamera);
+stopBtn.addEventListener('click', stopCamera);
+fullscreenBtn.addEventListener('click', () => {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else document.documentElement.requestFullscreen().catch(() => {});
+});
+</script>
+</body>
+</html>
